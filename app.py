@@ -34,6 +34,8 @@ RESERVATIONS_FILE = DATA_DIR / "reservations.json"
 PHOTO_META_FILE = DATA_DIR / "photo_metadata.json"
 SAVED_EVENTS_FILE = DATA_DIR / "saved_events.json"
 ALBUMS_FILE = DATA_DIR / "trip_albums.json"
+FUEL_FILE = DATA_DIR / "fuel_log.json"
+BUDGET_FILE = DATA_DIR / "budget_log.json"
 
 US_STATES = [
     "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA",
@@ -52,6 +54,8 @@ MEMORY_PROMPTS = [
     "A place worth coming back to",
     "Best conversation",
 ]
+
+BUDGET_CATEGORIES = ["Food", "Fuel", "Campground", "Entertainment", "Repairs", "Shopping", "Supplies", "Other"]
 
 DEPARTURE_ITEMS = [
     "Slides in",
@@ -138,6 +142,8 @@ def ensure_storage() -> None:
         PHOTO_META_FILE,
         SAVED_EVENTS_FILE,
         ALBUMS_FILE,
+        FUEL_FILE,
+        BUDGET_FILE,
     ]:
         if not path.exists():
             path.write_text("[]", encoding="utf-8")
@@ -1059,6 +1065,45 @@ def page_header() -> None:
         .quick-actions button {
             min-height: 3rem;
         }
+
+        div[data-testid="stMetric"] {
+            transition: box-shadow 0.18s ease, transform 0.18s ease;
+        }
+
+        div[data-testid="stMetric"]:hover {
+            box-shadow: 0 12px 30px rgba(34, 49, 63, 0.13);
+            transform: translateY(-2px);
+        }
+
+        div[data-testid="stMetricValue"] {
+            font-size: 1.45rem !important;
+            font-weight: 800;
+            color: var(--deep-teal);
+        }
+
+        .stProgress > div > div {
+            background: linear-gradient(90deg, var(--teal), var(--coral));
+            border-radius: 999px;
+        }
+
+        .stProgress > div {
+            background: rgba(0, 166, 166, 0.12);
+            border-radius: 999px;
+            height: 0.5rem;
+        }
+
+        .stExpander > details > summary {
+            font-weight: 700;
+            color: var(--deep-teal);
+        }
+
+        div[data-testid="stContainer"] {
+            transition: box-shadow 0.15s ease;
+        }
+
+        div[data-testid="stContainer"][data-border="true"]:hover {
+            box-shadow: 0 6px 18px rgba(34, 49, 63, 0.1);
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -1255,6 +1300,16 @@ def render_dashboard(location: dict[str, Any]) -> None:
     col6.metric("Roadside Finds", len(roadside))
     col7.metric("Maintenance Notes", len(maintenance))
     col8.metric("Current Area", f"{location.get('name', 'Unknown')}, {location.get('admin1', '')}")
+
+    fuel_records = load_records(FUEL_FILE)
+    budget_records = load_records(BUDGET_FILE)
+    f_stats = fuel_stats(fuel_records)
+    b_total = sum(float(e.get("amount", 0) or 0) for e in budget_records)
+    col9, col10, col11, col12 = st.columns(4)
+    col9.metric("Fuel Fill-ups", f_stats["fill_ups"])
+    col10.metric("Avg MPG", f"{f_stats['avg_mpg']:.1f}" if f_stats["avg_mpg"] > 0 else "Log 2+ fill-ups")
+    col11.metric("Fuel Spent", f"${f_stats['total_cost']:.2f}" if f_stats["total_cost"] > 0 else "Not tracked yet")
+    col12.metric("Total Trip Spend", f"${b_total:.2f}" if budget_records else "Not tracked yet")
 
     st.subheader("Route Board")
     visited_stops = [stop for stop in stops if stop.get("status") == "Visited"]
@@ -2047,6 +2102,167 @@ def render_family_view(location: dict[str, Any]) -> None:
             st.info("No favorite places saved yet.")
 
 
+def fuel_stats(fuel_records: list[dict[str, Any]]) -> dict[str, Any]:
+    sorted_records = sorted(fuel_records, key=lambda r: (r.get("date", ""), r.get("id", "")))
+    total_gallons = sum(float(r.get("gallons", 0) or 0) for r in fuel_records)
+    total_fuel_cost = sum(float(r.get("total_cost", 0) or 0) for r in fuel_records)
+    avg_ppg = total_fuel_cost / total_gallons if total_gallons > 0 else 0
+    mpg_readings = []
+    for i in range(1, len(sorted_records)):
+        prev, curr = sorted_records[i - 1], sorted_records[i]
+        prev_odo = float(prev.get("odometer") or 0)
+        curr_odo = float(curr.get("odometer") or 0)
+        gal = float(curr.get("gallons") or 0)
+        if curr_odo > prev_odo > 0 and gal > 0:
+            mpg_readings.append((curr_odo - prev_odo) / gal)
+    avg_mpg = sum(mpg_readings) / len(mpg_readings) if mpg_readings else 0
+    return {
+        "total_gallons": total_gallons,
+        "total_cost": total_fuel_cost,
+        "avg_ppg": avg_ppg,
+        "avg_mpg": avg_mpg,
+        "fill_ups": len(fuel_records),
+    }
+
+
+def render_fuel_log() -> None:
+    st.subheader("Fuel Log")
+    fuel_records = load_records(FUEL_FILE)
+    with st.expander("Log a fill-up", expanded=not bool(fuel_records)):
+        with st.form("fuel_form", clear_on_submit=True):
+            col1, col2 = st.columns(2)
+            fill_date = col1.date_input("Date", value=date.today())
+            fill_location = col2.text_input("Location (City, State)")
+            col3, col4, col5 = st.columns(3)
+            odometer = col3.number_input("Odometer (miles)", min_value=0, step=1, value=0)
+            gallons = col4.number_input("Gallons", min_value=0.0, step=0.001, format="%.3f", value=0.0)
+            price_per_gallon = col5.number_input("Price/gal ($)", min_value=0.0, step=0.001, format="%.3f", value=0.0)
+            notes = st.text_input("Notes (optional)")
+            submitted = st.form_submit_button("Save fill-up", use_container_width=True)
+        if submitted:
+            total = round(gallons * price_per_gallon, 2)
+            add_record(
+                FUEL_FILE,
+                {
+                    "id": datetime.now().isoformat(),
+                    "date": str(fill_date),
+                    "location": fill_location,
+                    "odometer": odometer,
+                    "gallons": gallons,
+                    "price_per_gallon": price_per_gallon,
+                    "total_cost": total,
+                    "notes": notes,
+                },
+            )
+            st.success(f"Fill-up saved — ${total:.2f} total.")
+            st.rerun()
+
+    if not fuel_records:
+        st.info("Log your first fill-up above to start tracking fuel costs and miles per gallon.")
+        return
+
+    stats = fuel_stats(fuel_records)
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Total Fuel Cost", f"${stats['total_cost']:.2f}")
+    col2.metric("Total Gallons", f"{stats['total_gallons']:.1f} gal")
+    col3.metric("Avg Price/Gallon", f"${stats['avg_ppg']:.3f}")
+    col4.metric("Avg MPG", f"{stats['avg_mpg']:.1f}" if stats["avg_mpg"] > 0 else "Need 2+ fill-ups")
+
+    st.subheader("Fill-up History")
+    for record in sorted(fuel_records, key=lambda r: r.get("date", ""), reverse=True):
+        with st.container(border=True):
+            col1, col2, col3, col4, col5 = st.columns([2, 1, 1, 1, 1])
+            col1.markdown(f"**{record.get('location', 'Unknown')}**")
+            col1.caption(record.get("date", ""))
+            col2.metric("Gallons", f"{float(record.get('gallons', 0)):.3f}")
+            col3.metric("$/gal", f"${float(record.get('price_per_gallon', 0)):.3f}")
+            col4.metric("Total", f"${float(record.get('total_cost', 0)):.2f}")
+            odo = record.get("odometer")
+            col5.metric("Odometer", f"{int(odo):,} mi" if odo else "—")
+            if record.get("notes"):
+                st.caption(record["notes"])
+
+
+def render_budget() -> None:
+    st.subheader("Trip Budget")
+    expenses = load_records(BUDGET_FILE)
+    with st.expander("Add an expense", expanded=not bool(expenses)):
+        with st.form("budget_form", clear_on_submit=True):
+            col1, col2, col3 = st.columns(3)
+            expense_date = col1.date_input("Date", value=date.today())
+            category = col2.selectbox("Category", BUDGET_CATEGORIES)
+            amount = col3.number_input("Amount ($)", min_value=0.0, step=0.01, format="%.2f", value=0.0)
+            col4, col5 = st.columns(2)
+            description = col4.text_input("Description")
+            expense_location = col5.text_input("Location (optional)")
+            notes = st.text_input("Notes (optional)")
+            submitted = st.form_submit_button("Save expense", use_container_width=True)
+        if submitted:
+            if not description:
+                st.warning("Add a description before saving.")
+            else:
+                add_record(
+                    BUDGET_FILE,
+                    {
+                        "id": datetime.now().isoformat(),
+                        "date": str(expense_date),
+                        "category": category,
+                        "description": description,
+                        "amount": amount,
+                        "location": expense_location,
+                        "notes": notes,
+                    },
+                )
+                st.success(f"${amount:.2f} saved under {category}.")
+                st.rerun()
+
+    if not expenses:
+        st.info("Log your first expense above to start tracking the trip budget.")
+        return
+
+    total_spend = sum(float(e.get("amount", 0) or 0) for e in expenses)
+    category_totals: dict[str, float] = {}
+    for expense in expenses:
+        cat = expense.get("category", "Other")
+        category_totals[cat] = category_totals.get(cat, 0) + float(expense.get("amount", 0) or 0)
+
+    dates = sorted(e.get("date", "") for e in expenses if e.get("date"))
+    daily_avg = 0.0
+    if len(dates) >= 2:
+        try:
+            span = (datetime.fromisoformat(dates[-1]) - datetime.fromisoformat(dates[0])).days + 1
+            daily_avg = total_spend / span
+        except ValueError:
+            pass
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Total Spent", f"${total_spend:.2f}")
+    col2.metric("Expenses Logged", len(expenses))
+    col3.metric("Daily Average", f"${daily_avg:.2f}" if daily_avg else "—")
+    top_cat = max(category_totals, key=lambda c: category_totals[c]) if category_totals else "—"
+    col4.metric("Biggest Category", top_cat)
+
+    st.subheader("Spending by Category")
+    for cat, cat_amount in sorted(category_totals.items(), key=lambda x: x[1], reverse=True):
+        pct = cat_amount / total_spend if total_spend > 0 else 0
+        label_col, amt_col = st.columns([4, 1])
+        label_col.markdown(f"**{cat}**")
+        amt_col.markdown(f"**${cat_amount:.2f}** &nbsp;({pct:.0%})")
+        st.progress(pct)
+
+    st.subheader("Recent Expenses")
+    for expense in sorted(expenses, key=lambda e: e.get("date", ""), reverse=True)[:30]:
+        with st.container(border=True):
+            col1, col2, col3 = st.columns([3, 1, 1])
+            col1.markdown(f"**{expense.get('description', 'Expense')}**")
+            loc_detail = f" · {expense.get('location', '')}" if expense.get("location") else ""
+            col1.caption(f"{expense.get('category', 'Other')}{loc_detail}")
+            col2.caption(expense.get("date", ""))
+            col3.markdown(f"**${float(expense.get('amount', 0)):.2f}**")
+            if expense.get("notes"):
+                st.caption(expense["notes"])
+
+
 def main() -> None:
     ensure_storage()
     page_header()
@@ -2064,6 +2280,8 @@ def main() -> None:
             "Prep",
             "Reservations",
             "Favorites",
+            "Fuel",
+            "Budget",
             "Family View",
             "Fun Stuff",
             "Recap",
@@ -2092,14 +2310,18 @@ def main() -> None:
     with tabs[9]:
         render_favorites()
     with tabs[10]:
-        render_family_view(location)
+        render_fuel_log()
     with tabs[11]:
-        render_fun_stuff()
+        render_budget()
     with tabs[12]:
-        render_recap()
+        render_family_view(location)
     with tabs[13]:
-        render_maintenance()
+        render_fun_stuff()
     with tabs[14]:
+        render_recap()
+    with tabs[15]:
+        render_maintenance()
+    with tabs[16]:
         render_cloud_storage_status()
 
 
